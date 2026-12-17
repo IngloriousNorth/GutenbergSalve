@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Gutenberg Salve",
+  "version": "1.1",
+  "permissions": ["storage", "tabs", "scripting"],
+  "host_permissions": ["https://*.gutenberg.org/*"],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "gutenberg-bookmarker@example.com",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    },
+    "gecko_android": {}
+  },
+  "action": {
+    "default_title": "Gutenberg Bookmarks",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*.gutenberg.org/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

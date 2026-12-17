@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      width: 360px;
+      margin: 12px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    h3 {
+      margin: 0;
+      font-size: 15px;
+    }
+    #clear-btn {
+      font-size: 12px;
+      padding: 4px 8px;
+      cursor: pointer;
+    }
+    .book {
+      padding: 8px 4px;
+      border-bottom: 1px solid #ddd;
+    }
+    .book-link {
+      font-weight: 600;
+      cursor: pointer;
+      color: #0060df;
+      text-decoration: none;
+      display: block;
+      margin-bottom: 4px;
+    }
+    .book-link:hover {
+      text-decoration: underline;
+    }
+    .chapter {
+      font-size: 12px;
+      color: #444;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h3>Gutenberg Salve</h3>
+    <button id="clear-btn" type="button">Clear</button>
+  </div>
+  <div id="list">Loading...</div>
+  <script src="popup.js"></script>
+</body>
+</html>
