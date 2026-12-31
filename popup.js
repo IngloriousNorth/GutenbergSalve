@@ -10,7 +10,8 @@ function buildJumpUrl(book) {
   const baseUrl = book.url.split("#")[0];
   const target = book.Bookmark && book.Bookmark.Target;
   if (target && target.anchor) {
-    return `${baseUrl}${target.anchor.startsWith("#") ? target.anchor : `#${target.anchor}`}`;
+    const anchor = target.anchor.startsWith("#") ? target.anchor : `#${target.anchor}`;
+    return `${baseUrl}${anchor}`;
   }
   return baseUrl;
 }
@@ -34,14 +35,14 @@ async function openBook(book) {
   const scrollY = target && typeof target.scrollY === "number" ? target.scrollY : 0;
   const anchor = target && target.anchor ? target.anchor.replace(/^#/, "") : null;
 
-  // Store a one-shot jump request so content.js can scroll reliably after Android layout/images settle
   await storage.set({
     pendingJump: {
       baseUrl,
       bookId: book.id,
       anchor,
       scrollY,
-      chapter: target && target.chapter ? target.chapter : null,
+      chapter: target && typeof target.chapter === "string" ? target.chapter : null,
+      section: target && typeof target.section === "string" ? target.section : null,
       createdAt: Date.now()
     }
   });
@@ -53,7 +54,6 @@ async function openBook(book) {
     await browser.tabs.create({ url: jumpUrl });
   }
 
-  // Close the popup so Firefox for Android doesn't leave it stuck over the page
   setTimeout(() => {
     try {
       window.close();

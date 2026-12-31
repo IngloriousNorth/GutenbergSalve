@@ -1,5 +1,13 @@
 const storage = browser.storage.local;
 
+// Serialize all storage.local mutations to eliminate read-modify-write races
+let storageQueue = Promise.resolve();
+function enqueueStorage(task) {
+  const next = storageQueue.then(task, task);
+  storageQueue = next.catch(() => {});
+  return next;
+}
+
 function getBookIdFromUrl(urlStr) {
   try {
     const u = new URL(urlStr);
@@ -84,42 +92,48 @@ function isBookReaderPage() {
   );
 }
 
-async function recordBookFromLink(link) {
+function findBookIndex(books, urlStr, id) {
+  const base = (urlStr || "").split("#")[0];
+  return books.findIndex(
+    (b) =>
+      b.url.split("#")[0] === base ||
+      base.startsWith(b.url.split("#")[0]) ||
+      (id && b.id === id)
+  );
+}
+
+function recordBookFromLink(link) {
   const href = link.href.split("#")[0];
   const id = getBookIdFromUrl(href);
   const { title, author, formattedLabel } = extractTitleAndAuthor(link);
 
-  const { books = [] } = await storage.get("books");
-  const existingIndex = books.findIndex(
-    (b) => b.url.split("#")[0] === href || b.id === id
-  );
+  return enqueueStorage(async () => {
+    const { books = [] } = await storage.get("books");
+    const existingIndex = findBookIndex(books, href, id);
 
-  if (existingIndex === -1) {
-    books.push({
-      id,
-      title,
-      author,
-      label: formattedLabel,
-      url: link.href,
-      clickedAt: new Date().toISOString(),
-      Bookmark: {
-        Target: null
+    if (existingIndex === -1) {
+      books.push({
+        id,
+        title,
+        author,
+        label: formattedLabel,
+        url: link.href,
+        clickedAt: new Date().toISOString(),
+        Bookmark: { Target: null }
+      });
+      await storage.set({ books });
+    } else {
+      const existing = books[existingIndex];
+      if (title && (!existing.title || existing.title === existing.url)) {
+        existing.title = title;
       }
-    });
-    await storage.set({ books });
-  } else {
-    const existing = books[existingIndex];
-    if (title && (!existing.title || existing.title === existing.url)) {
-      existing.title = title;
+      if (author && !existing.author) existing.author = author;
+      if (formattedLabel && (!existing.label || existing.label === existing.url)) {
+        existing.label = formattedLabel;
+      }
+      await storage.set({ books });
     }
-    if (author && !existing.author) {
-      existing.author = author;
-    }
-    if (formattedLabel && (!existing.label || existing.label === existing.url)) {
-      existing.label = formattedLabel;
-    }
-    await storage.set({ books });
-  }
+  });
 }
 
 function handleReadOnlineEvent(event) {
@@ -128,36 +142,31 @@ function handleReadOnlineEvent(event) {
   recordBookFromLink(link);
 }
 
-// Capture both pointerdown and click so mobile/desktop navigations don't preempt storage writes
 document.addEventListener("pointerdown", handleReadOnlineEvent, true);
 document.addEventListener("click", handleReadOnlineEvent, true);
 
-// Ensure reader pages opened via any path still have a book record with title/author
-async function ensureCurrentBookRecorded() {
-  if (!isBookReaderPage()) return;
+function ensureCurrentBookRecorded() {
+  if (!isBookReaderPage()) return Promise.resolve();
   const baseUrl = window.location.href.split("#")[0];
   const id = getBookIdFromUrl(baseUrl);
   const { title, author, formattedLabel } = extractTitleAndAuthor(null);
 
-  const { books = [] } = await storage.get("books");
-  const idx = books.findIndex(
-    (b) => b.url.split("#")[0] === baseUrl || b.id === id
-  );
-
-  if (idx === -1) {
-    books.push({
-      id,
-      title,
-      author,
-      label: formattedLabel,
-      url: baseUrl,
-      clickedAt: new Date().toISOString(),
-      Bookmark: {
-        Target: null
-      }
-    });
-    await storage.set({ books });
-  }
+  return enqueueStorage(async () => {
+    const { books = [] } = await storage.get("books");
+    const idx = findBookIndex(books, baseUrl, id);
+    if (idx === -1) {
+      books.push({
+        id,
+        title,
+        author,
+        label: formattedLabel,
+        url: baseUrl,
+        clickedAt: new Date().toISOString(),
+        Bookmark: { Target: null }
+      });
+      await storage.set({ books });
+    }
+  });
 }
 
 function isMultiWorkEdition() {
@@ -183,7 +192,6 @@ function looksLikeWorkTitle(text, tagName) {
   if (/^(chapter|book|part|section|letter|stave|act|scene|canto|volume)\s+[ivxlcdm0-9]+\b/i.test(text)) {
     return false;
   }
-
   const isAllCaps =
     text === text.toUpperCase() && /[A-Z]{3}/.test(text) && text.length >= 4;
   return ["H1", "H2"].includes(tagName) || isAllCaps;
@@ -193,70 +201,146 @@ function findEnclosingWork(headings, currentIndex) {
   for (let i = currentIndex - 1; i >= 0; i--) {
     const el = headings[i];
     const text = cleanText(el.textContent);
-    if (looksLikeWorkTitle(text, el.tagName)) {
-      return text;
-    }
+    if (looksLikeWorkTitle(text, el.tagName)) return text;
   }
   return null;
 }
 
 function getChapterHeadings() {
+  // Include h1-h4 and Gutenberg chapter-like blocks, including nested headings (Pride and Prejudice)
   const candidates = Array.from(
-    document.querySelectorAll("h1, h2, h3, h4, p, div")
+    document.querySelectorAll("h1, h2, h3, h4, p.chapter, div.chapter, p, div")
   );
 
   return candidates.filter((el) => {
+    const tag = el.tagName;
+    if (["H1", "H2", "H3", "H4"].includes(tag)) {
+      const text = cleanText(el.textContent);
+      return text.length > 0 && text.length <= 220;
+    }
     if (el.children.length > 3) return false;
     const text = cleanText(el.textContent);
     if (!text || text.length > 160) return false;
-
-    const tag = el.tagName;
-    if (["H1", "H2", "H3", "H4"].includes(tag)) return true;
-
     return isSectionOrChapterLabel(text);
   });
 }
 
-async function setBookmarkTarget(target) {
+function findAnchorForElement(el) {
+  if (el.id) return `#${el.id}`;
+  const named = el.querySelector("[id], a[name]");
+  if (named) {
+    const id = named.id || named.getAttribute("name");
+    if (id) return `#${id}`;
+  }
+  const prev = el.previousElementSibling;
+  if (prev && prev.tagName === "A" && prev.getAttribute("name") && !prev.textContent.trim()) {
+    return `#${prev.getAttribute("name")}`;
+  }
+  return null;
+}
+
+function setBookmarkTarget(target, { force = false } = {}) {
   const currentUrl = window.location.href.split("#")[0];
   const currentId = getBookIdFromUrl(currentUrl);
 
-  const { books = [] } = await storage.get("books");
-  const idx = books.findIndex(
-    (b) =>
-      b.url.split("#")[0] === currentUrl ||
-      currentUrl.startsWith(b.url.split("#")[0]) ||
-      b.id === currentId
-  );
+  return enqueueStorage(async () => {
+    const { books = [] } = await storage.get("books");
+    const idx = findBookIndex(books, currentUrl, currentId);
+    if (idx === -1) return;
 
-  if (idx === -1) return;
+    const prev = books[idx].Bookmark?.Target;
+    if (
+      !force &&
+      prev &&
+      prev.chapter === target.chapter &&
+      Math.abs((prev.scrollY || 0) - target.scrollY) < 40
+    ) {
+      return;
+    }
 
-  const prev = books[idx].Bookmark?.Target;
-  if (
-    prev &&
-    prev.chapter === target.chapter &&
-    Math.abs((prev.scrollY || 0) - target.scrollY) < 40
-  ) {
-    return;
-  }
+    books[idx].Bookmark = {
+      ...(books[idx].Bookmark || {}),
+      Target: target
+    };
 
-  books[idx].Bookmark = {
-    ...(books[idx].Bookmark || {}),
-    Target: target
-  };
-
-  await storage.set({ books });
+    await storage.set({ books });
+  });
 }
 
 let isRestoringScroll = false;
+let headingsCache = [];
+
+function buildTargetFromHeading(el, headings) {
+  const index = headings.indexOf(el);
+  const verbatimText = el.textContent; // Preserves exact heading text on click/bookmark
+  const sectionText = cleanText(verbatimText);
+  const anchor = findAnchorForElement(el);
+  const absTop = Math.round(el.getBoundingClientRect().top + window.scrollY);
+
+  let work = null;
+  let chapterDisplay = verbatimText;
+
+  if (isMultiWorkEdition() || isSectionOrChapterLabel(sectionText)) {
+    work = findEnclosingWork(headings, index);
+    if (work && work.toLowerCase() !== sectionText.toLowerCase()) {
+      chapterDisplay = `${work} — ${verbatimText.trim()}`;
+    }
+  }
+
+  return {
+    chapter: chapterDisplay,
+    section: verbatimText,
+    work,
+    anchor,
+    scrollY: absTop,
+    url: window.location.href.split("#")[0],
+    updatedAt: new Date().toISOString()
+  };
+}
+
+// Clicking a chapter heading ALWAYS updates the bookmark verbatim
+function bindHeadingClicks(headings) {
+  const headingSet = new Set(headings);
+  document.addEventListener(
+    "click",
+    (event) => {
+      let node = event.target.closest("h1, h2, h3, h4, p, div");
+      while (node && !headingSet.has(node)) {
+        node = node.parentElement;
+      }
+      if (!node) return;
+      const target = buildTargetFromHeading(node, headings);
+      setBookmarkTarget(target, { force: true });
+    },
+    true
+  );
+}
+
+function syncActiveHeadingFromScroll() {
+  if (isRestoringScroll || !headingsCache.length) return;
+  const threshold = 120;
+  let active = null;
+
+  for (const el of headingsCache) {
+    const top = el.getBoundingClientRect().top;
+    if (top <= threshold) {
+      active = el;
+    } else {
+      break;
+    }
+  }
+
+  if (!active) return;
+  const target = buildTargetFromHeading(active, headingsCache);
+  setBookmarkTarget(target);
+}
 
 function findHeadingByChapterText(chapterText) {
   if (!chapterText) return null;
-  const normalized = cleanText(chapterText).toLowerCase();
-  const headings = getChapterHeadings();
+  const targetClean = cleanText(chapterText).toLowerCase();
   return (
-    headings.find((el) => cleanText(el.textContent).toLowerCase() === normalized) ||
-    headings.find((el) => normalized.endsWith(cleanText(el.textContent).toLowerCase())) ||
+    headingsCache.find((el) => cleanText(el.textContent).toLowerCase() === targetClean) ||
+    headingsCache.find((el) => targetClean.endsWith(cleanText(el.textContent).toLowerCase())) ||
     null
   );
 }
@@ -264,7 +348,10 @@ function findHeadingByChapterText(chapterText) {
 function applyScrollTarget(jump) {
   let el = null;
   if (jump.anchor) {
-    el = document.getElementById(jump.anchor);
+    el = document.getElementById(jump.anchor) || document.querySelector(`[name="${CSS.escape(jump.anchor)}"]`);
+  }
+  if (!el && jump.section) {
+    el = findHeadingByChapterText(jump.section);
   }
   if (!el && jump.chapter) {
     el = findHeadingByChapterText(jump.chapter);
@@ -272,11 +359,13 @@ function applyScrollTarget(jump) {
 
   if (el) {
     el.scrollIntoView({ behavior: "instant", block: "start" });
-    return;
+    return true;
   }
   if (typeof jump.scrollY === "number" && jump.scrollY > 0) {
     window.scrollTo({ top: jump.scrollY, behavior: "instant" });
+    return true;
   }
+  return false;
 }
 
 async function restorePendingJumpIfAny() {
@@ -285,7 +374,7 @@ async function restorePendingJumpIfAny() {
 
   const ageMs = Date.now() - (pendingJump.createdAt || 0);
   if (ageMs > 30000) {
-    await storage.remove("pendingJump");
+    await enqueueStorage(() => storage.remove("pendingJump"));
     return;
   }
 
@@ -296,71 +385,50 @@ async function restorePendingJumpIfAny() {
   }
 
   isRestoringScroll = true;
-  await storage.remove("pendingJump");
+  await enqueueStorage(() => storage.remove("pendingJump"));
 
-  const runPasses = () => {
+  const restoreOnce = () => {
     requestAnimationFrame(() => applyScrollTarget(pendingJump));
-    setTimeout(() => applyScrollTarget(pendingJump), 250);
-    setTimeout(() => applyScrollTarget(pendingJump), 800);
-    setTimeout(() => {
-      applyScrollTarget(pendingJump);
-      isRestoringScroll = false;
-    }, 1500);
   };
 
   if (document.readyState === "complete") {
-    runPasses();
+    restoreOnce();
   } else {
-    window.addEventListener("load", runPasses, { once: true });
+    window.addEventListener("load", restoreOnce, { once: true });
   }
+
+  // Single settle pass after fonts/images finish laying out
+  setTimeout(() => {
+    applyScrollTarget(pendingJump);
+    isRestoringScroll = false;
+  }, 600);
 }
 
 function observeChaptersAutomatically() {
-  const headings = getChapterHeadings();
-  if (!headings.length) return;
+  headingsCache = getChapterHeadings();
+  if (!headingsCache.length) return;
 
-  const multiWork = isMultiWorkEdition();
+  bindHeadingClicks(headingsCache);
+
+  let scrollTimer = null;
+  const onScroll = () => {
+    if (scrollTimer) return;
+    scrollTimer = setTimeout(() => {
+      scrollTimer = null;
+      syncActiveHeadingFromScroll();
+    }, 150);
+  };
+
+  window.addEventListener("scroll", onScroll, { passive: true });
 
   const observer = new IntersectionObserver(
-    (entries) => {
-      if (isRestoringScroll) return;
-      for (const entry of entries) {
-        if (!entry.isIntersecting && entry.boundingClientRect.top <= 0) {
-          const el = entry.target;
-          const index = headings.indexOf(el);
-          const sectionText = cleanText(el.textContent);
-          const anchor = el.id ? `#${el.id}` : null;
-
-          let work = null;
-          let chapterDisplay = sectionText;
-
-          if (multiWork || isSectionOrChapterLabel(sectionText)) {
-            work = findEnclosingWork(headings, index);
-            if (work && work.toLowerCase() !== sectionText.toLowerCase()) {
-              chapterDisplay = `${work} — ${sectionText}`;
-            }
-          }
-
-          setBookmarkTarget({
-            chapter: chapterDisplay,
-            section: sectionText,
-            work,
-            anchor,
-            scrollY: Math.round(window.scrollY),
-            url: window.location.href.split("#")[0],
-            updatedAt: new Date().toISOString()
-          });
-        }
-      }
+    () => {
+      if (!isRestoringScroll) syncActiveHeadingFromScroll();
     },
-    {
-      root: null,
-      rootMargin: "0px",
-      threshold: 0
-    }
+    { root: null, rootMargin: "-10% 0px -80% 0px", threshold: 0 }
   );
 
-  headings.forEach((h) => observer.observe(h));
+  headingsCache.forEach((h) => observer.observe(h));
 }
 
 async function init() {
@@ -378,4 +446,4 @@ if (document.readyState === "loading") {
 window.addEventListener("pageshow", () => {
   ensureCurrentBookRecorded();
   restorePendingJumpIfAny();
-})
+});
