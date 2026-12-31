@@ -378,4 +378,4 @@ if (document.readyState === "loading") {
 window.addEventListener("pageshow", () => {
   ensureCurrentBookRecorded();
   restorePendingJumpIfAny();
-});
+})
